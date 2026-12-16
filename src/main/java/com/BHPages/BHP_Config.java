@@ -3,6 +3,10 @@ package com.BHPages;
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
+import net.runelite.client.config.Range;
+
+import java.util.EnumSet;
+import java.util.Set;
 
 @ConfigGroup("BH Pages")
 public interface BHP_Config extends Config
@@ -50,5 +54,91 @@ public interface BHP_Config extends Config
 	{
 		return false;
 	}
+
+	@ConfigItem(
+			position = 5,
+			keyName = "maxHitPanel",
+			name = "Show max hit estimate",
+			description = "Add the max hit estimate (Inspect gear) below LMS/BH kc"
+	)
+	default boolean maxHitPanel()
+	{
+		return true;
+	}
+
+	@Range(min = 1)
+	@ConfigItem(
+			position = 6,
+			keyName = "maxSavedWeapons",
+			name = "Saved weapons per opponent",
+			description = "How many different weapons are remembered for each opponent you inspect, the most recent ones are kept. Lower it to keep the saved gear file small."
+	)
+	default int maxSavedWeapons()
+	{
+		return 3;
+	}
+
+	@ConfigItem(
+			position = 7,
+			keyName = "showMelee",
+			name = "Show melee options",
+			description = "Show the melee prayer picker and melee weapons in the max hit estimate. Turn off if your opponents do not use melee."
+	)
+	default boolean showMelee()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+			position = 8,
+			keyName = "showRanged",
+			name = "Show ranged options",
+			description = "Show the ranged prayer, arrow and bolt pickers and ranged weapons in the max hit estimate. Turn off if your opponents do not use ranged."
+	)
+	default boolean showRanged()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+			position = 9,
+			keyName = "showMagic",
+			name = "Show magic options",
+			description = "Show the magic prayer and spell pickers and magic weapons in the max hit estimate. Turn off if your opponents do not use magic."
+	)
+	default boolean showMagic()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+			position = 10,
+			keyName = "maxHitTooltip",
+			name = "Show max hit tooltip",
+			description = "Show the gear and notes tooltip when hovering the max hit estimate."
+	)
+	default boolean maxHitTooltip()
+	{
+		return true;
+	}
+
+	//managed from the dropdown in the notes panel
+	@ConfigItem(
+			keyName = "maxHitWeapons",
+			name = "Max hit weapons",
+			description = "Weapons listed in the max hit estimate.",
+			hidden = true
+	)
+	default Set<BHP_MaxHit.Weapon> maxHitWeapons()
+	{
+		return EnumSet.noneOf(BHP_MaxHit.Weapon.class);
+	}
+
+	@ConfigItem(
+			keyName = "maxHitWeapons",
+			name = "",
+			description = ""
+	)
+	void maxHitWeapons(Set<BHP_MaxHit.Weapon> weapons);
 
 }

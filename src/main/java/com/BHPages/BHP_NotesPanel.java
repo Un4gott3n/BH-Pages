@@ -5,14 +5,24 @@ import javax.inject.Singleton;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 
+import com.BHPages.session.SavedGear;
 import com.BHPages.session.SessionHandler;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.base.Strings;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
+import net.runelite.api.GameState;
 import net.runelite.api.Experience;
 import net.runelite.api.Player;
+import net.runelite.api.PlayerComposition;
+import net.runelite.api.WorldView;
+import net.runelite.api.kit.KitType;
+import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.game.ItemManager;
+import net.runelite.client.game.ItemEquipmentStats;
+import net.runelite.client.game.ItemStats;
 import net.runelite.client.game.SpriteManager;
 import net.runelite.client.hiscore.*;
 
@@ -28,11 +38,17 @@ import net.runelite.client.util.ImageUtil;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.BufferedImage;
+import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.EnumSet;
 
 import net.runelite.client.util.QuantityFormatter;
+import net.runelite.client.util.Text;
 import org.apache.commons.lang3.StringUtils;
 
 @Slf4j
@@ -47,6 +63,10 @@ public class BHP_NotesPanel extends JPanel
     private final SessionHandler sessionHandler;
     //group to hold all the skill levels & cmb level
     private final SpriteManager spriteManager;
+    private final Client client;
+    private final ClientThread clientThread;
+    private final ItemManager itemManager;
+    private final ConfigManager configManager;
 
     //panel assets
     private final JPanel BHP_NotesPanel = new JPanel(new GridBagLayout());
@@ -62,6 +82,36 @@ public class BHP_NotesPanel extends JPanel
     private final JLabel surgeYesBoost;
     private final JPanel minigamePanel;
     private final JPanel bosskcPanel;
+    private final JComboBox<BHP_MaxHit.Ring> ringBox = new JComboBox<>(BHP_MaxHit.Ring.values());
+    private final JComboBox<BHP_MaxHit.OffensivePrayer> prayerBox = new JComboBox<>(BHP_MaxHit.OffensivePrayer.MELEE_PRAYERS);
+    private final JComboBox<BHP_MaxHit.OffensivePrayer> rangedPrayerBox = new JComboBox<>(BHP_MaxHit.OffensivePrayer.RANGED_PRAYERS);
+    private final JComboBox<BHP_MaxHit.OffensivePrayer> magicPrayerBox = new JComboBox<>(BHP_MaxHit.OffensivePrayer.MAGIC_PRAYERS);
+    private final JComboBox<BHP_MaxHit.Arrow> arrowBox = new JComboBox<>(BHP_MaxHit.Arrow.values());
+    private final JComboBox<BHP_MaxHit.Bolt> boltBox = new JComboBox<>(BHP_MaxHit.Bolt.values());
+    private final JComboBox<BHP_MaxHit.Spell> spellBox = new JComboBox<>(BHP_MaxHit.Spell.values());
+    private final JComboBox<String> weaponBox = new JComboBox<>();
+    private final JPanel maxHitPanel = new JPanel(new GridLayout(0, 1, 0, 5));
+    private final JPanel maxHitResults = new JPanel(new GridBagLayout());
+
+    //All indexed by BHP_MaxHit.MELEE / RANGED / MAGIC.
+    //the opponent the levels and gear below belong to: the last name looked up, not what is being typed in the search bar
+    private String lookedUp = "";
+    //the pickers saved per opponent (ring and prayers), by their config key
+    private final Map<String, JComboBox<? extends Enum<?>>> opponentPickers = new HashMap<>();
+    //true while an opponent's saved picks are put back, so that isn't saved as a new pick
+    private boolean restoringPicks;
+    //opponent strength, ranged and magic levels from the hiscores, -1 when unknown
+    private final int[] oppLevel = {-1, -1, -1};
+    //the opponent's visible gear: read by "Inspect gear", or the saved one from the last time they were inspected. null when neither.
+    private SavedGear oppGear;
+    //true while oppGear is the saved one and not what they are wearing now
+    private boolean lastSeen;
+    //this opponent's saved weapons by item name, at most the "Saved weapons per opponent" config
+    private final Set<String> oppWeapons = new LinkedHashSet<>();
+    //every weapon inspected or loaded this session, by item name. Used for the weapons BHP_MaxHit.Weapon doesn't have.
+    private final Map<String, SavedGear> seenWeapons = new HashMap<>();
+    //item stats of the weapons BHP_MaxHit.Weapon has, see loadWeaponStats()
+    private final Map<BHP_MaxHit.Weapon, ItemEquipmentStats> weaponStats = new EnumMap<>(BHP_MaxHit.Weapon.class);
 
     //Runescape character usernames are limited to 12 chars
     int MAX_USERNAME_LENGTH = 12;
@@ -124,8 +174,15 @@ public class BHP_NotesPanel extends JPanel
                    NameAutocompleter nameAutocompleter,
                    HiscoreClient hiscoreClient,
                    SessionHandler sessionHandler,
-                   SpriteManager spriteManager )
+                   SpriteManager spriteManager,
+                   ClientThread clientThread,
+                   ItemManager itemManager,
+                   ConfigManager configManager )
     {
+        this.client = client;
+        this.clientThread = clientThread;
+        this.itemManager = itemManager;
+        this.configManager = configManager;
         this.BHPplugin = plugin;
         this.BHPconfig = config;
         this.nameAutocompleter = nameAutocompleter;
@@ -342,6 +399,66 @@ public class BHP_NotesPanel extends JPanel
         c.gridy = 6;
         add(minigamePanel, c);
 
+        //max hit estimate: ring & prayer are not visible on other players so they are picked manually
+        maxHitPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
+
+        JButton inspectButton = new JButton("Inspect gear");
+        inspectButton.setToolTipText("Reads your opponent's worn gear, they must be in range.");
+        inspectButton.addActionListener(evt -> inspectGear());
+        keepPicked(ringBox, "ringBox", true);
+        prayerBox.setSelectedItem(BHP_MaxHit.OffensivePrayer.PIETY);
+        keepPicked(prayerBox, "prayerBox", true);
+
+        maxHitPanel.add(inspectButton);
+        maxHitPanel.add(ringBox);
+        maxHitPanel.add(prayerBox);
+        rangedPrayerBox.setSelectedItem(BHP_MaxHit.OffensivePrayer.RIGOUR);
+        keepPicked(rangedPrayerBox, "rangedPrayerBox", true);
+        maxHitPanel.add(rangedPrayerBox);
+        magicPrayerBox.setSelectedItem(BHP_MaxHit.OffensivePrayer.AUGURY);
+        keepPicked(magicPrayerBox, "magicPrayerBox", true);
+        maxHitPanel.add(magicPrayerBox);
+        //ammo and spells can't be seen either. Worst case by default.
+        arrowBox.setSelectedItem(BHP_MaxHit.Arrow.DRAGON);
+        arrowBox.setToolTipText("Arrows for the bows in the max hit list. The magic shortbow fires amethyst arrows at best.");
+        keepPicked(arrowBox, "arrowBox", false);
+        maxHitPanel.add(arrowBox);
+        boltBox.setSelectedItem(BHP_MaxHit.Bolt.DRAGONSTONE);
+        boltBox.setToolTipText("Bolts for the crossbows in the max hit list. All but the rune crossbow are assumed to fire the dragon bolt version. The hunters' crossbows fire their own bolts.");
+        keepPicked(boltBox, "boltBox", false);
+        maxHitPanel.add(boltBox);
+        spellBox.setToolTipText("Spell for the magic weapons in the max hit list, with its base max hit.");
+        keepPicked(spellBox, "spellBox", false);
+        maxHitPanel.add(spellBox);
+
+        weaponBox.setToolTipText("Add weapons to the max hit list. Remove them with the x next to their name.");
+        updateWeaponBox();
+        weaponBox.addActionListener(evt ->
+        {
+            Object picked = weaponBox.getSelectedItem();
+            for (BHP_MaxHit.Weapon weapon : BHP_MaxHit.Weapon.values())
+            {
+                if (weapon.displayName.equals(picked)) //not the prompt, and not the box being rebuilt
+                {
+                    setListed(weapon, true);
+                    return;
+                }
+            }
+        });
+        maxHitPanel.add(weaponBox);
+
+        c.weightx = 1;
+        c.gridwidth = 2;
+        c.fill = GridBagConstraints.HORIZONTAL;
+        c.gridx = 0;
+        c.gridy = 7;
+        add(maxHitPanel, c);
+
+        maxHitResults.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        updateMaxHit();
+        c.gridy = 8;
+        add(maxHitResults, c);
+
         bosskcPanel = new JPanel();
         bosskcPanel.setLayout(new GridLayout(0, 3));
         bosskcPanel.setBackground(ColorScheme.DARKER_GRAY_COLOR);
@@ -358,7 +475,7 @@ public class BHP_NotesPanel extends JPanel
         c.gridwidth = 2;
         c.fill = GridBagConstraints.HORIZONTAL;
         c.gridx = 0;
-        c.gridy = 7;
+        c.gridy = 9;
         add(bosskcPanel, c);
 
 
@@ -422,6 +539,25 @@ public class BHP_NotesPanel extends JPanel
             label.setToolTipText(skill == null ? "Combat" : skill.getName());
         }
 
+        //new opponent: forget the last one's levels and gear, and bring back this one's gear from the last time they were inspected
+        lookedUp = lookup;
+        loadWeaponStats();
+        Arrays.fill(oppLevel, -1);
+        oppWeapons.clear();
+        oppGear = null;
+        restorePicks(lookup);
+        List<SavedGear> saved = sessionHandler.getGearForPlayer(lookup, maxSavedWeapons());
+        if (!saved.isEmpty())
+        {
+            showGear(saved, true);
+            maxHitResults.setToolTipText(BHPconfig.maxHitTooltip() ? "Gear from your last inspect" : null);
+        }
+        else
+        {
+            maxHitResults.setToolTipText(null);
+            updateMaxHit();
+        }
+
         //set endpoint to normal (change later?)
         selectedEndPoint = HiscoreEndpoint.NORMAL;
 
@@ -463,6 +599,15 @@ public class BHP_NotesPanel extends JPanel
         repaint();
 
         nameAutocompleter.addToSearchHistory(result.getPlayer().toLowerCase());
+
+        //unranked skills come back as level 1 with -1 exp
+        Skill strength = result.getSkill(STRENGTH);
+        Skill ranged = result.getSkill(RANGED);
+        oppLevel[BHP_MaxHit.MELEE] = strength.getExperience() == -1L ? -1 : strength.getLevel();
+        oppLevel[BHP_MaxHit.RANGED] = ranged.getExperience() == -1L ? -1 : ranged.getLevel();
+        Skill magic = result.getSkill(MAGIC);
+        oppLevel[BHP_MaxHit.MAGIC] = magic.getExperience() == -1L ? -1 : magic.getLevel();
+        updateMaxHit();
 
         for (Map.Entry<HiscoreSkill, JLabel> entry : skillLabels.entrySet())
         {
@@ -534,6 +679,470 @@ public class BHP_NotesPanel extends JPanel
 
             label.setToolTipText(detailsHtml(result, skill));
         }
+    }
+
+    //Sums the strength, ranged strength and magic damage bonus of the opponent's visible gear. The client only knows it while they are rendered (in range).
+    //What was read is saved for the opponent, like their note.
+    private void inspectGear()
+    {
+        final String playerName = lookedUp;
+        final String name = Text.toJagexName(playerName);
+        loadWeaponStats();
+
+        clientThread.invoke(() ->
+        {
+            PlayerComposition composition = null;
+            WorldView worldView = client.getTopLevelWorldView();
+            if (worldView != null)
+            {
+                for (Player player : worldView.players())
+                {
+                    if (player.getName() != null && Text.toJagexName(player.getName()).equalsIgnoreCase(name))
+                    {
+                        composition = player.getPlayerComposition();
+                        break;
+                    }
+                }
+            }
+
+            if (composition == null)
+            {
+                SwingUtilities.invokeLater(() ->
+                {
+                    //what was read or loaded before stays listed
+                    updateMaxHit();
+                    ((JLabel) maxHitResults.getComponent(0)).setText(oppGear == null ? "Opponent not in range" : "Not in range");
+                });
+                return;
+            }
+
+            final int[] gear = new int[3];
+            final int[] weapon = new int[3];
+            final int[] shield = new int[3];
+            String wielded = "Unarmed";
+            int weaponStyle = BHP_MaxHit.MELEE;
+            boolean twoHanded = false;
+            StringBuilder details = new StringBuilder("<html>Gear (strength / ranged strength / magic damage):<br>");
+            for (KitType kitType : KitType.values())
+            {
+                int itemId = composition.getEquipmentId(kitType);
+                if (itemId == -1)
+                {
+                    continue;
+                }
+
+                ItemStats stats = itemManager.getItemStats(itemId);
+                ItemEquipmentStats equipment = stats == null ? null : stats.getEquipment();
+                int[] item = equipment == null ? new int[3] : bonuses(equipment);
+                String itemName = client.getItemDefinition(itemId).getName();
+                for (int style = 0; style < 3; style++)
+                {
+                    gear[style] += item[style];
+                    if (kitType == KitType.WEAPON)
+                    {
+                        weapon[style] = item[style];
+                    }
+                    else if (kitType == KitType.SHIELD)
+                    {
+                        shield[style] = item[style];
+                    }
+                }
+                if (kitType == KitType.WEAPON)
+                {
+                    wielded = itemName;
+                    if (equipment != null)
+                    {
+                        int meleeAttack = Math.max(equipment.getAstab(), Math.max(equipment.getAslash(), equipment.getAcrush()));
+                        weaponStyle = BHP_MaxHit.styleOf(meleeAttack, equipment.getArange(), equipment.getAmagic());
+                        twoHanded = equipment.isTwoHanded();
+                    }
+                }
+                details.append(String.format("%s (%+d / %+d / %s%%)<br>", itemName, item[BHP_MaxHit.MELEE], item[BHP_MaxHit.RANGED], item[BHP_MaxHit.MAGIC] / 10f));
+            }
+            details.append("<br>Hit: normal attack. Spec: special attack. +N: extra damage.<br>")
+                    .append("Assumes potions and the best style.<br>")
+                    .append("x removes a weapon, + saves it for this opponent.</html>");
+
+            final SavedGear inspected = new SavedGear(wielded, weaponStyle, twoHanded, gear, weapon, shield);
+            SwingUtilities.invokeLater(() ->
+            {
+                maxHitResults.setToolTipText(BHPconfig.maxHitTooltip() ? details.toString() : null);
+                showGear(sessionHandler.updateGear(playerName, inspected, maxSavedWeapons()), false);
+            });
+        });
+    }
+
+    //the config is a number typed by the user, anything under 1 would leave nothing to list
+    private int maxSavedWeapons()
+    {
+        return Math.max(1, BHPconfig.maxSavedWeapons());
+    }
+
+    //Lists the max hits for the opponent's saved gear, most recent first: the first one was just inspected,
+    //or is the last one of an opponent who isn't in view yet. The others are only listed for their weapon.
+    private void showGear(List<SavedGear> gears, boolean saved)
+    {
+        oppGear = gears.get(0);
+        lastSeen = saved;
+        oppWeapons.clear();
+        for (SavedGear gear : gears)
+        {
+            seenWeapons.put(gear.getWeaponName(), gear);
+            if (!gear.getWeaponName().equals("Unarmed"))
+            {
+                oppWeapons.add(gear.getWeaponName());
+            }
+        }
+        updateMaxHit();
+    }
+
+    //strength, ranged strength and magic damage (in tenths of a percent) of an item, indexed by style
+    private static int[] bonuses(ItemEquipmentStats equipment)
+    {
+        return new int[]{equipment.getStr(), equipment.getRstr(), Math.round(equipment.getMdmg() * 10)};
+    }
+
+    //Reads the item stats of the weapons in BHP_MaxHit.Weapon. Item stats are only safe to read on the client thread and RuneLite
+    //downloads them when it starts, so this runs at every lookup and inspect until they are all there. Their rows read "?" until then.
+    private void loadWeaponStats()
+    {
+        if (weaponStats.size() == BHP_MaxHit.Weapon.values().length)
+        {
+            return;
+        }
+
+        clientThread.invokeLater(() ->
+        {
+            if (client.getGameState().ordinal() < GameState.LOGIN_SCREEN.ordinal())
+            {
+                return false; //the game cache isn't loaded yet, try again
+            }
+
+            Map<BHP_MaxHit.Weapon, ItemEquipmentStats> loaded = new EnumMap<>(BHP_MaxHit.Weapon.class);
+            for (BHP_MaxHit.Weapon weapon : BHP_MaxHit.Weapon.values())
+            {
+                ItemStats stats = itemManager.getItemStats(weapon.itemId);
+                if (stats != null && stats.getEquipment() != null)
+                {
+                    loaded.put(weapon, stats.getEquipment());
+                }
+            }
+            SwingUtilities.invokeLater(() ->
+            {
+                weaponStats.putAll(loaded);
+                updateMaxHit();
+            });
+            return true;
+        });
+    }
+
+    //The weapons the user has listed. A weapon that was renamed or removed since it was saved comes back from the config as null.
+    private Set<BHP_MaxHit.Weapon> listedWeapons()
+    {
+        Set<BHP_MaxHit.Weapon> listed = EnumSet.noneOf(BHP_MaxHit.Weapon.class);
+        for (BHP_MaxHit.Weapon weapon : BHPconfig.maxHitWeapons())
+        {
+            if (weapon != null)
+            {
+                listed.add(weapon);
+            }
+        }
+        return listed;
+    }
+
+    private void setListed(BHP_MaxHit.Weapon weapon, boolean list)
+    {
+        Set<BHP_MaxHit.Weapon> listed = listedWeapons();
+        if (list ? listed.add(weapon) : listed.remove(weapon))
+        {
+            BHPconfig.maxHitWeapons(listed);
+        }
+
+        updateWeaponBox();
+        updateMaxHit();
+    }
+
+    //Only offers the weapons that aren't listed yet, a listed one is removed from its row in the max hit list
+    private void updateWeaponBox()
+    {
+        Set<BHP_MaxHit.Weapon> listed = listedWeapons();
+
+        weaponBox.removeAllItems();
+        weaponBox.addItem("Add weapon...");
+        for (BHP_MaxHit.Weapon weapon : BHP_MaxHit.Weapon.values())
+        {
+            if (!listed.contains(weapon) && styleShown(weapon.style))
+            {
+                weaponBox.addItem(weapon.displayName);
+            }
+        }
+    }
+
+    //Rebuilds the max hit list: their current weapon first, then the weapons the user listed and this opponent's own
+    private void updateMaxHit()
+    {
+        maxHitResults.removeAll();
+
+        if (oppGear == null)
+        {
+            addMaxHitRow("Max hit: --", "", "");
+        }
+        else
+        {
+            addMaxHitRow(lastSeen ? "Last seen" : "Weapon", "Hit", "Spec");
+
+            String weaponName = oppGear.getWeaponName();
+            BHP_MaxHit.Weapon wielded = BHP_MaxHit.Weapon.named(weaponName);
+            if (wielded != null)
+            {
+                addWeaponRow(weaponName, wielded);
+            }
+            else
+            {
+                addOtherRow(weaponName);
+            }
+
+            Set<BHP_MaxHit.Weapon> listed = listedWeapons();
+            for (String name : oppWeapons)
+            {
+                BHP_MaxHit.Weapon weapon = BHP_MaxHit.Weapon.named(name);
+                if (weapon != null)
+                {
+                    listed.add(weapon);
+                }
+            }
+            for (BHP_MaxHit.Weapon weapon : BHP_MaxHit.Weapon.values())
+            {
+                if (weapon != wielded && listed.contains(weapon))
+                {
+                    addWeaponRow(weapon.displayName, weapon);
+                }
+            }
+            for (String name : oppWeapons)
+            {
+                if (BHP_MaxHit.Weapon.named(name) == null && !name.equals(weaponName))
+                {
+                    addOtherRow(name);
+                }
+            }
+        }
+
+        maxHitResults.revalidate();
+        maxHitResults.repaint();
+    }
+
+    //weapons of a combat style turned off in the config are left out of the max hit list
+    private boolean styleShown(int style)
+    {
+        return style == BHP_MaxHit.MELEE ? BHPconfig.showMelee() : style == BHP_MaxHit.RANGED ? BHPconfig.showRanged() : BHPconfig.showMagic();
+    }
+
+    //always assume the opponent has a potion (or heart) running
+    private int boosted(int style)
+    {
+        int level = oppLevel[style];
+        return style == BHP_MaxHit.MELEE ? BHP_MaxHit.superCombat(level)
+                : style == BHP_MaxHit.RANGED ? BHP_MaxHit.rangingPotion(level)
+                : BHP_MaxHit.saturatedHeart(level);
+    }
+
+    private int prayerPercent(int style)
+    {
+        JComboBox<BHP_MaxHit.OffensivePrayer> prayers = style == BHP_MaxHit.MELEE ? prayerBox : style == BHP_MaxHit.RANGED ? rangedPrayerBox : magicPrayerBox;
+        return prayers.getItemAt(prayers.getSelectedIndex()).strengthPercent;
+    }
+
+    //The opponent's gear bonus with their weapon (and shield, for a two-handed weapon) swapped for one with the given bonus
+    private int bonusWith(int style, int bonus, boolean twoHanded)
+    {
+        return oppGear.getGear()[style] - oppGear.getWeapon()[style] - (twoHanded ? oppGear.getShield()[style] : 0) + bonus
+                + ringBox.getItemAt(ringBox.getSelectedIndex()).bonus[style];
+    }
+
+    private void addWeaponRow(String name, BHP_MaxHit.Weapon weapon)
+    {
+        int style = weapon.style;
+        if (!styleShown(style))
+        {
+            return;
+        }
+        ItemEquipmentStats stats = weaponStats.get(weapon);
+        boolean current = name.equals(oppGear.getWeaponName());
+        String savedName = current ? name : oppWeapons.stream().filter(n -> BHP_MaxHit.Weapon.named(n) == weapon).findFirst().orElse(null);
+        //the x takes a saved weapon off this opponent's list, or else a listed one off yours
+        Runnable remove = current && !lastSeen ? null
+                : savedName != null ? () -> removeSaved(savedName)
+                : () -> setListed(weapon, false);
+        Runnable add = savedName == null && stats != null && maxSavedWeapons() > 1 ? () -> addSaved(weapon, stats) : null;
+        if (stats == null || oppLevel[style] < 1)
+        {
+            addMaxHitRow(name, "?", "", remove, add); //item stats not loaded yet, or level not on the hiscores
+            return;
+        }
+
+        int boosted = boosted(style);
+        int prayer = prayerPercent(style);
+        int bonus = bonusWith(style, bonuses(stats)[style], stats.isTwoHanded());
+        BHP_MaxHit.Arrow arrow = arrowBox.getItemAt(arrowBox.getSelectedIndex());
+        BHP_MaxHit.Bolt bolt = boltBox.getItemAt(boltBox.getSelectedIndex());
+        BHP_MaxHit.Spell spell = spellBox.getItemAt(spellBox.getSelectedIndex());
+
+        addMaxHitRow(name, weapon.hit(boosted, bonus, prayer, arrow, bolt, spell), weapon.special(boosted, bonus, prayer, arrow, bolt, spell), remove, add);
+    }
+
+    //Saves a listed weapon for this opponent, as a swap into their current gear
+    private void addSaved(BHP_MaxHit.Weapon weapon, ItemEquipmentStats stats)
+    {
+        SavedGear added = oppGear.swap(weapon.displayName, weapon.style, stats.isTwoHanded(), bonuses(stats));
+        showGear(sessionHandler.addGear(lookedUp, added, maxSavedWeapons()), lastSeen);
+    }
+
+    private void removeSaved(String weaponName)
+    {
+        List<SavedGear> left = sessionHandler.removeGear(lookedUp, weaponName, maxSavedWeapons());
+        if (left.isEmpty())
+        {
+            oppGear = null;
+            oppWeapons.clear();
+            maxHitResults.setToolTipText(null);
+            updateMaxHit();
+        }
+        else
+        {
+            showGear(left, lastSeen);
+        }
+    }
+
+    //A weapon BHP_MaxHit.Weapon doesn't have: worked out from its own item stats, with no special attack
+    private void addOtherRow(String name)
+    {
+        SavedGear seen = seenWeapons.get(name);
+        int style = seen.getWeaponStyle();
+        if (!styleShown(style))
+        {
+            return;
+        }
+        Runnable remove = name.equals(oppGear.getWeaponName()) && !lastSeen ? null : () -> removeSaved(name);
+        //a thrown weapon (knives, darts, throwing axes) is its own ammo: one-handed with a ranged strength of its own
+        //shortcut: the ammo of any other unlisted ranged weapon is unknown so it gets no number, add it to BHP_MaxHit.Weapon to do better
+        boolean thrown = !seen.isTwoHanded() && seen.getWeapon()[BHP_MaxHit.RANGED] > 0;
+        if (style == BHP_MaxHit.RANGED && !thrown || oppLevel[style] < 1)
+        {
+            addMaxHitRow(name, "?", "", remove, null);
+            return;
+        }
+
+        int bonus = bonusWith(style, seen.getWeapon()[style], seen.isTwoHanded());
+        int hit = style == BHP_MaxHit.MAGIC
+                ? spellBox.getItemAt(spellBox.getSelectedIndex()).maxHit(bonus + prayerPercent(style) * 10)
+                : BHP_MaxHit.maxHit(boosted(style), bonus, prayerPercent(style));
+        addMaxHitRow(name, String.valueOf(hit), "", remove, null);
+    }
+
+    private void addMaxHitRow(String name, String hit, String special)
+    {
+        addMaxHitRow(name, hit, special, null, null);
+    }
+
+    //remove: what this row's x does, add: what its + does (save the weapon for this opponent), null for no button
+    private void addMaxHitRow(String name, String hit, String special, Runnable remove, Runnable add)
+    {
+        GridBagConstraints c = new GridBagConstraints();
+        c.gridy = maxHitResults.getComponentCount() / 4;
+        c.insets = new Insets(2, 4, 2, 0);
+
+        //one cell for both buttons keeps every row at four components
+        JPanel buttons = new JPanel(new GridLayout(1, 0));
+        buttons.setOpaque(false);
+        if (remove != null)
+        {
+            buttons.add(rowButton("x", "Remove " + name + " from the list", ColorScheme.PROGRESS_ERROR_COLOR, remove));
+        }
+        if (add != null)
+        {
+            buttons.add(rowButton("+", "Save " + name + " to this opponent's weapons", ColorScheme.PROGRESS_COMPLETE_COLOR, add));
+        }
+        maxHitResults.add(buttons, c);
+
+        c.insets = new Insets(2, 4, 2, 4);
+        c.fill = GridBagConstraints.HORIZONTAL;
+        c.weightx = 1;
+
+        JLabel nameLabel = new JLabel(name);
+        //a long weapon name must not widen the panel, GridBagLayout collapses every row to its minimum size when it doesn't fit
+        Dimension nameSize = new Dimension(0, nameLabel.getPreferredSize().height);
+        nameLabel.setPreferredSize(nameSize);
+        nameLabel.setMinimumSize(nameSize);
+        maxHitResults.add(nameLabel, c);
+
+        c.weightx = 0;
+        maxHitResults.add(new JLabel(hit, JLabel.RIGHT), c);
+        maxHitResults.add(new JLabel(special, JLabel.RIGHT), c);
+    }
+
+    //restores the picker's last choice and saves every change, so it survives a relaunch. Per opponent pickers also save it for the opponent looked up.
+    private <T extends Enum<T>> void keepPicked(JComboBox<T> box, String key, boolean perOpponent)
+    {
+        if (perOpponent)
+        {
+            opponentPickers.put(key, box);
+        }
+        T saved = configManager.getConfiguration("BH Pages", key, box.getItemAt(0).getDeclaringClass());
+        if (saved != null)
+        {
+            box.setSelectedItem(saved);
+        }
+        box.addActionListener(evt ->
+        {
+            if (restoringPicks)
+            {
+                return;
+            }
+            T picked = box.getItemAt(box.getSelectedIndex());
+            configManager.setConfiguration("BH Pages", key, picked);
+            if (perOpponent && !lookedUp.isEmpty())
+            {
+                sessionHandler.updatePick(lookedUp, key, picked.name());
+            }
+            updateMaxHit();
+        });
+    }
+
+    //puts back the ring and prayers last picked for this opponent, the pickers keep their last choice for anyone never picked for
+    private void restorePicks(String playerName)
+    {
+        Map<String, String> picks = sessionHandler.getPicksForPlayer(playerName);
+        restoringPicks = true;
+        try
+        {
+            for (Map.Entry<String, JComboBox<? extends Enum<?>>> picker : opponentPickers.entrySet())
+            {
+                JComboBox<? extends Enum<?>> box = picker.getValue();
+                for (int i = 0; i < box.getItemCount(); i++)
+                {
+                    if (box.getItemAt(i).name().equals(picks.get(picker.getKey())))
+                    {
+                        box.setSelectedIndex(i);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            restoringPicks = false;
+        }
+    }
+
+    private static JButton rowButton(String text, String tooltip, Color color, Runnable action)
+    {
+        JButton button = new JButton(text);
+        button.setToolTipText(tooltip);
+        button.setForeground(color);
+        button.setMargin(new Insets(0, 0, 0, 0));
+        button.setBorderPainted(false);
+        button.setContentAreaFilled(false);
+        button.addActionListener(evt -> action.run());
+        return button;
     }
 
     private JPanel makeHiscorePanel(HiscoreSkill skill)
@@ -791,6 +1400,30 @@ public class BHP_NotesPanel extends JPanel
     private void postSaveMsg(String msg)
     {
         BHPplugin.chatGameMessage(msg);
+    }
+
+    public void showMaxHitPanel(boolean option)
+    {
+        maxHitPanel.setVisible(option);
+        maxHitResults.setVisible(option);
+
+        //GridLayout keeps a gap for hidden components, so the pickers of hidden combat styles are taken out instead
+        boolean melee = BHPconfig.showMelee(), ranged = BHPconfig.showRanged(), magic = BHPconfig.showMagic();
+        boolean[] shown = {melee, ranged, magic, ranged, ranged, magic};
+        JComboBox<?>[] boxes = {prayerBox, rangedPrayerBox, magicPrayerBox, arrowBox, boltBox, spellBox};
+        int index = 2; //after the inspect button and ring box
+        for (int i = 0; i < boxes.length; i++)
+        {
+            maxHitPanel.remove(boxes[i]);
+            if (shown[i])
+            {
+                maxHitPanel.add(boxes[i], index++);
+            }
+        }
+        updateWeaponBox();
+        updateMaxHit();
+        maxHitPanel.revalidate();
+        maxHitPanel.repaint();
     }
 
     public void showBossPanel(Boolean option)
